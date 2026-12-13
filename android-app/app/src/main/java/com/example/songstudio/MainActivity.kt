@@ -41,7 +41,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.*
 
-private data class UiState(
+data class UiState(
     val reference: Uri? = null, val beat: Uri? = null, val recording: Boolean = false,
     val status: String = "اختر ملفًا صوتيًا للبدء.", val busy: Boolean = false,
     val endpoint: String = "", val lyric: String = "", val preset: String = "متوازن",
