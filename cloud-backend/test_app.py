@@ -92,6 +92,8 @@ def test_convert_template_unknown_placeholder_and_mock_success(tmp_path, monkeyp
     monkeypatch.setattr(backend.subprocess, 'run', fake_run)
     ok = client.post('/convert', json=req)
     assert ok.status_code == 200 and ok.json()['session_id'] == sid and ok.json()['file'] == 'converted.wav'
+    preview = client.get(f"/files/{sid}/converted.wav")
+    assert preview.status_code == 200 and preview.headers['content-type'].startswith('audio/wav') and len(preview.content) > 44
     assert '--reference' in calls[0][0] and '--input' in calls[0][0]
 
 def test_legacy_convert_session_vocals(tmp_path, monkeypatch):

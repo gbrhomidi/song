@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -42,6 +43,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -86,7 +89,14 @@ data class UiState(
     val low: Float = 0f,
     val mid: Float = 0f,
     val high: Float = 0f,
-    val normalize: Boolean = true
+    val normalize: Boolean = true,
+    val previewPlaying: Boolean = false,
+    val previewLoading: Boolean = false,
+    val previewIsConverted: Boolean = false,
+    val previewPosition: Int = 0,
+    val previewDuration: Int = 0,
+    val convertedPreviewReady: Boolean = false,
+    val lastConversionError: String = ""
 )
 
 // ================= ViewModel =================
@@ -99,6 +109,9 @@ class StudioViewModel : ViewModel() {
     private var echo: AcousticEchoCanceler? = null
     private var backingPlayer: MediaPlayer? = null
     private var recordingFile: File? = null
+    private var convertedPreviewFile: File? = null
+    private var previewPlayer: MediaPlayer? = null
+    private var previewProgressJob: Job? = null
     private var audioThread: Thread? = null
     @Volatile private var shouldRecord = false
 
@@ -142,8 +155,8 @@ class StudioViewModel : ViewModel() {
         val raw = state.endpoint.trim().trimEnd('/')
         require(raw.isNotBlank()) { "أدخل عنوان API الأساسي أولاً." }
         val parsed = URL(raw)
-        val secure = parsed.scheme == "https"
-        val local = parsed.scheme == "http" && (parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "::1")
+        val secure = parsed.protocol.equals("https", ignoreCase = true)
+        val local = parsed.protocol.equals("http", ignoreCase = true) && (parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "::1")
         require(secure || local) { "استخدم HTTPS للخادم البعيد؛ HTTP مسموح فقط على الجهاز المحلي." }
         return raw
     }
@@ -169,9 +182,37 @@ class StudioViewModel : ViewModel() {
     private fun json(path: String, method: String = "GET", body: JSONObject? = null) =
         request(path, method, body).let { c -> try { JSONObject(c.inputStream.bufferedReader().use { it.readText() }) } finally { c.disconnect() } }
 
+    private fun download(path: String, destination: File) {
+        val conn = (URL(base() + path).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"; connectTimeout = 20000; readTimeout = 180000
+            setRequestProperty("Accept", "audio/wav")
+            if (state.apiKey.isNotBlank()) setRequestProperty("X-API-Key", state.apiKey.trim())
+        }
+        try {
+            if (conn.responseCode !in 200..299) {
+                val code = conn.responseCode
+                val detail = try { conn.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
+                error("تعذر تنزيل معاينة التحويل HTTP $code${detail?.take(300)?.let { ": $it" } ?: ""}")
+            }
+            conn.inputStream.use { input -> destination.outputStream().use { output -> input.copyTo(output) } }
+            require(destination.length() > 44L) { "ملف المعاينة المحمّل فارغ أو غير صالح." }
+        } catch (e: Exception) {
+            destination.delete()
+            throw e
+        } finally { conn.disconnect() }
+    }
+
     private fun upload(uri: Uri, path: String): JSONObject {
         val ctx = appContext ?: error("تعذر الوصول إلى التطبيق")
         val boundary = "----SongStudio${System.currentTimeMillis()}"
+        val displayName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "audio.wav"
+        val extension = displayName.substringAfterLast('.', "wav").lowercase(Locale.ROOT).takeIf { it in setOf("wav", "flac", "mp3", "ogg", "m4a", "aac", "opus") }
+            ?: error("صيغة الملف الصوتي غير مدعومة؛ اختر WAV أو FLAC أو MP3 أو M4A أو OGG أو AAC أو OPUS.")
+        val contentType = ctx.contentResolver.getType(uri) ?: when (extension) {
+            "wav" -> "audio/wav"; "flac" -> "audio/flac"; "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; else -> "audio/$extension"
+        }
         val conn = (URL(base() + path).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; connectTimeout = 20000; readTimeout = 180000; doOutput = true
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
@@ -181,10 +222,15 @@ class StudioViewModel : ViewModel() {
         val input = ctx.contentResolver.openInputStream(uri) ?: error("تعذر فتح الملف")
         val bytes = input.readBytes(); input.close()
         conn.outputStream.use { out ->
-            out.write("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.wav\"\r\nContent-Type: audio/wav\r\n\r\n".toByteArray())
+            out.write("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.$extension\"\r\nContent-Type: $contentType\r\n\r\n".toByteArray())
             out.write(bytes); out.write("\r\n--$boundary--\r\n".toByteArray())
         }
-        if (conn.responseCode !in 200..299) error("فشل الرفع HTTP ${conn.responseCode}")
+        if (conn.responseCode !in 200..299) {
+            val code = conn.responseCode
+            val detail = try { conn.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
+            conn.disconnect()
+            error("فشل الرفع HTTP $code${detail?.take(300)?.let { ": $it" } ?: ""}")
+        }
         val text = conn.inputStream.bufferedReader().use { it.readText() }
         conn.disconnect()
         return JSONObject(text)
@@ -196,6 +242,94 @@ class StudioViewModel : ViewModel() {
         viewModelScope.launch {
             try { work() } catch (e: Exception) { state = state.copy(status = "تعذر إكمال العملية: ${e.message ?: "خطأ غير معروف"}") }
             finally { state = state.copy(busy = false) }
+        }
+    }
+
+    fun playPreview(useConverted: Boolean) {
+        val file = if (useConverted) convertedPreviewFile else recordingFile
+        if (file == null || !file.isFile || file.length() <= 44L) {
+            return fail(if (useConverted) "معاينة الصوت المحوّل غير متاحة؛ تحقق من اكتمال التحويل وتنزيل الناتج." else "سجّل مقطعًا أولًا للمعاينة.")
+        }
+        stopPreview()
+        state = state.copy(previewIsConverted = useConverted, previewLoading = true, previewPosition = 0, previewDuration = 0)
+        try {
+            val player = MediaPlayer()
+            previewPlayer = player
+            player.setAudioAttributes(AudioAttributes.Builder().setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            player.setDataSource(file.absolutePath)
+            player.setOnPreparedListener { prepared ->
+                if (previewPlayer !== prepared) return@setOnPreparedListener
+                prepared.start()
+                state = state.copy(previewPlaying = true, previewLoading = false, previewDuration = prepared.duration, previewPosition = 0,
+                    status = if (useConverted) "تُشغّل معاينة الصوت بعد التحويل." else "تُشغّل معاينة التسجيل الخام.")
+                trackPreviewProgress(prepared)
+            }
+            player.setOnCompletionListener { completed ->
+                if (previewPlayer === completed) {
+                    previewProgressJob?.cancel()
+                    state = state.copy(previewPlaying = false, previewLoading = false, previewPosition = 0)
+                }
+            }
+            player.setOnErrorListener { failed, _, _ ->
+                if (previewPlayer === failed) {
+                    stopPreview()
+                    fail("تعذر تشغيل ملف المعاينة.")
+                }
+                true
+            }
+            player.prepareAsync()
+        } catch (e: Exception) {
+            stopPreview()
+            fail("تعذر تشغيل المعاينة: ${e.message ?: "خطأ غير معروف"}")
+        }
+    }
+
+    fun pausePreview() {
+        try {
+            previewPlayer?.let { player ->
+                if (player.isPlaying) player.pause()
+                state = state.copy(previewPlaying = false, previewPosition = player.currentPosition)
+                previewProgressJob?.cancel()
+            }
+        } catch (_: Exception) { stopPreview() }
+    }
+
+    fun resumePreview() {
+        try {
+            previewPlayer?.let { player ->
+                if (state.previewDuration > 0 && state.previewPosition >= state.previewDuration) player.seekTo(0)
+                if (!player.isPlaying) player.start()
+                state = state.copy(previewPlaying = true, previewPosition = player.currentPosition)
+                trackPreviewProgress(player)
+            } ?: playPreview(state.previewIsConverted)
+        } catch (e: Exception) { fail("تعذر استئناف المعاينة: ${e.message ?: "خطأ غير معروف"}") }
+    }
+
+    fun stopPreview() {
+        previewProgressJob?.cancel()
+        previewProgressJob = null
+        try { previewPlayer?.stop() } catch (_: Exception) {}
+        try { previewPlayer?.release() } catch (_: Exception) {}
+        previewPlayer = null
+        state = state.copy(previewPlaying = false, previewLoading = false, previewPosition = 0, previewDuration = 0)
+    }
+
+    fun seekPreview(positionMs: Int) {
+        try {
+            val player = previewPlayer ?: return
+            val target = positionMs.coerceIn(0, state.previewDuration)
+            player.seekTo(target)
+            state = state.copy(previewPosition = target)
+        } catch (_: Exception) {}
+    }
+
+    private fun trackPreviewProgress(player: MediaPlayer) {
+        previewProgressJob?.cancel()
+        previewProgressJob = viewModelScope.launch {
+            while (previewPlayer === player && player.isPlaying) {
+                state = state.copy(previewPosition = player.currentPosition)
+                delay(200)
+            }
         }
     }
 
@@ -266,6 +400,10 @@ class StudioViewModel : ViewModel() {
         if (!granted) return fail("يلزم السماح باستخدام الميكروفون.")
         if (state.recording) return
         try {
+            stopPreview()
+            convertedPreviewFile?.delete()
+            convertedPreviewFile = null
+            state = state.copy(converted = "", convertedPreviewReady = false, lastConversionError = "", takeReady = false, previewIsConverted = false)
             val rate = 48000
             val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             require(min > 0) { "تعذر تهيئة جهاز الصوت" }
@@ -319,14 +457,34 @@ class StudioViewModel : ViewModel() {
         val f = recordingFile ?: return fail("ملف التسجيل غير موجود.")
         val profile = state.selected
         runTask("جارٍ رفع التسجيل وطلب التحويل...") {
-            require(profile.isNotBlank()) { "اختر ملفًا شخصيًا صالحًا من الخادم قبل التحويل." }
-            val sess = withContext(Dispatchers.IO) { upload(Uri.fromFile(f), "/upload") }.optString("session_id")
-            require(sess.isNotBlank()) { "لم يُرجع الخادم session_id للتسجيل." }
-            if (state.useBeat) state.beat?.let { withContext(Dispatchers.IO) { upload(it, "/upload-instrumental?session_id=${enc(sess)}") } }
-            val result = withContext(Dispatchers.IO) { json("/convert", "POST", JSONObject().put("session_id", sess).put("profile_id", profile).put("pitch_semitones", state.pitch.toInt()).put("consent_confirmed", true)) }
-            val file = result.optString("file"); val download = result.optString("download_url")
-            require(file.isNotBlank() || download.isNotBlank()) { "استجابة التحويل لا تحتوي ملفًا للتنزيل." }
-            state = state.copy(session = sess, converted = download.ifBlank { "/files/${enc(sess)}/${enc(file)}" }, status = "اكتمل التحويل السحابي. يمكنك تطبيق إعدادات المازج والتصدير.")
+            try {
+                require(profile.isNotBlank()) { "اختر ملفًا شخصيًا صالحًا من الخادم قبل التحويل." }
+                val s = state
+                val sess = withContext(Dispatchers.IO) { upload(Uri.fromFile(f), "/upload") }.optString("session_id")
+                require(sess.isNotBlank()) { "لم يُرجع الخادم session_id للتسجيل." }
+                if (s.useBeat) s.beat?.let { withContext(Dispatchers.IO) { upload(it, "/upload-instrumental?session_id=${enc(sess)}") } }
+                // يطبق ضبط الطبقة مرة واحدة في مرحلة المازج، لا مرتين في التحويل والرندر.
+                val result = withContext(Dispatchers.IO) { json("/convert", "POST", JSONObject().put("session_id", sess).put("profile_id", profile).put("pitch_semitones", 0).put("consent_confirmed", true)) }
+                val file = result.optString("file")
+                require(file.isNotBlank()) { "استجابة التحويل لا تحتوي اسم ملف صالحًا للتنزيل." }
+                val convertedPath = "/files/${enc(sess)}/${enc(file)}"
+                val cacheFile = File(appContext?.cacheDir ?: f.parentFile!!, "converted_${sess}.wav")
+                val previewReady = try {
+                    withContext(Dispatchers.IO) { download(convertedPath, cacheFile) }
+                    convertedPreviewFile = cacheFile
+                    true
+                } catch (_: Exception) {
+                    cacheFile.delete()
+                    convertedPreviewFile = null
+                    false
+                }
+                state = state.copy(session = sess, converted = convertedPath, convertedPreviewReady = previewReady, lastConversionError = "",
+                    status = if (previewReady) "اكتمل تحويل التسجيل باستخدام الملف المحدد. يمكنك معاينة الخام والمحوّل قبل تطبيق المازج." else "اكتمل التحويل السحابي، لكن تعذر تنزيل ملف المعاينة؛ ما زال بإمكانك تصدير المزيج من الخادم.")
+            } catch (e: Exception) {
+                val reason = e.message ?: "خطأ غير معروف"
+                state = state.copy(converted = "", convertedPreviewReady = false, lastConversionError = reason,
+                    status = "تعذر التحويل السحابي: $reason. يمكنك معاينة التسجيل الخام وتصديره جافًا فقط؛ لم تُطبق عليه مؤثرات أو بيانات الملف الصوتي.")
+            }
         }
     }
 
@@ -340,31 +498,33 @@ class StudioViewModel : ViewModel() {
             val bytes = withContext(Dispatchers.IO) { val c = request("/render", "POST", body); try { c.inputStream.use { it.readBytes() } } finally { c.disconnect() } }
             require(bytes.size > 44) { "استجابة الرندر فارغة أو غير صالحة." }
             val saved = withContext(Dispatchers.IO) { save(context, bytes, "songstudio_${System.currentTimeMillis()}.wav", "audio/wav") }
-            state = state.copy(status = "تم حفظ المزيج الناتج في الموسيقى: $saved")
+            state = state.copy(status = "تم حفظ المزيج المحوّل والمؤثرات في مجلد Music/SongStudio: $saved")
         }
     }
 
     private fun localExport(context: Context) {
         val file = recordingFile ?: return fail("سجّل مقطعًا أولًا.")
-        runTask("التحويل السحابي غير جاهز؛ جارٍ تصدير التسجيل الجاف محليًا...") {
+        runTask("جارٍ حفظ التسجيل الخام محليًا دون تحويل...") {
             val bytes = withContext(Dispatchers.IO) { file.readBytes() }
             val saved = withContext(Dispatchers.IO) { save(context, bytes, "songstudio_dry_${System.currentTimeMillis()}.wav", "audio/wav") }
-            state = state.copy(status = "لم يكتمل التحويل السحابي (${state.status}). حُفظ بديل محلي جاف دون تحويل ملف شخصي أو مؤثرات: $saved")
+            val reason = state.lastConversionError.takeIf(String::isNotBlank)?.let { "سبب تعذر التحويل: $it. " }.orEmpty()
+            state = state.copy(status = "${reason}حُفظ التسجيل الخام فقط في Music/SongStudio: $saved. لم يُطبق تحويل الملف الصوتي أو أي مؤثرات.")
         }
     }
 
     private fun save(ctx: Context, bytes: ByteArray, name: String, mime: String): String {
+        val relativePath = Environment.DIRECTORY_MUSIC + "/SongStudio"
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, name)
             put(MediaStore.Audio.Media.MIME_TYPE, mime)
-            put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/SongStudio")
+            put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
         }
         val uri = ctx.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: error("تعذر إنشاء ملف في MediaStore")
-        try { ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("تعذرت كتابة الملف"); return uri.toString() }
+        try { ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("تعذرت كتابة الملف"); return "$relativePath/$name" }
         catch (e: Exception) { ctx.contentResolver.delete(uri, null, null); throw e }
     }
 
-    override fun onCleared() { shouldRecord = false; release(); super.onCleared() }
+    override fun onCleared() { shouldRecord = false; release(); stopPreview(); super.onCleared() }
 }
  // ================= الألوان =================
 private val StudioDark = Color(0xFF0B0714)
@@ -473,6 +633,47 @@ private fun Screen(vm: StudioViewModel = viewModel()) {
             Text("تسجيل أحادي WAV بمعدل 48 kHz؛ عند الإيقاف يبدأ الرفع ثم التحويل تلقائياً.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
         }
 
+        StudioSection(title = "المعاينة قبل التصدير", icon = "🎧") {
+            Text("استمع إلى التسجيل الخام ثم إلى ناتج التحويل السحابي قبل حفظ المزيج.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                FilterChip(
+                    selected = !ui.previewIsConverted,
+                    onClick = { vm.playPreview(false) },
+                    enabled = ui.takeReady && !ui.recording && !ui.busy,
+                    label = { Text("🎙️ التسجيل الخام") },
+                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = StudioGold, selectedLabelColor = Color.Black),
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = ui.previewIsConverted,
+                    onClick = { vm.playPreview(true) },
+                    enabled = ui.takeReady && ui.convertedPreviewReady && !ui.recording && !ui.busy,
+                    label = { Text("✨ الصوت المحوّل") },
+                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = StudioPurple, selectedLabelColor = Color.White),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            PreviewPlayerCard(
+                isPlaying = ui.previewPlaying,
+                isLoading = ui.previewLoading,
+                isConverted = ui.previewIsConverted,
+                position = ui.previewPosition,
+                duration = ui.previewDuration,
+                canPreview = ui.takeReady && !ui.recording && !ui.busy && (!ui.previewIsConverted || ui.convertedPreviewReady),
+                onPlayPause = {
+                    if (ui.previewPlaying) vm.pausePreview()
+                    else if (ui.previewDuration > 0) vm.resumePreview()
+                    else vm.playPreview(ui.previewIsConverted)
+                },
+                onStop = vm::stopPreview,
+                onSeek = vm::seekPreview
+            )
+            Text(
+                if (ui.convertedPreviewReady) "المعاينة المحوّلة هي ناتج التحويل الصوتي؛ تُطبّق إعدادات المازج عند الحفظ." else "ستتاح معاينة الصوت المحوّل بعد نجاح التحويل وتنزيل الناتج. إذا تعذر التحويل، يظل الخام قابلًا للاستماع والتصدير فقط.",
+                style = MaterialTheme.typography.bodySmall, color = Color.LightGray
+            )
+        }
+
         StudioSection(title = "المازج والتصدير", icon = "🎛️") {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("صدى الأعراس", "استوديو دافئ", "صوت خام").forEach { name ->
@@ -574,6 +775,57 @@ private fun FilePickerRow(label: String, buttonText: String, onClick: () -> Unit
         )
         OutlinedButton(onClick = onClick) { Text(buttonText, color = StudioPink) }
     }
+}
+
+@Composable
+private fun PreviewPlayerCard(
+    isPlaying: Boolean,
+    isLoading: Boolean,
+    isConverted: Boolean,
+    position: Int,
+    duration: Int,
+    canPreview: Boolean,
+    onPlayPause: () -> Unit,
+    onStop: () -> Unit,
+    onSeek: (Int) -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.35f)), shape = RoundedCornerShape(18.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(if (isConverted) "✨ ناتج التحويل" else "🎙️ التسجيل الخام", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(when { isLoading -> "جارٍ التحضير"; isPlaying -> "يعمل الآن"; else -> "متوقف" }, color = if (isPlaying) StudioPink else Color.Gray, style = MaterialTheme.typography.bodySmall)
+            }
+            val fraction = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+            Slider(
+                value = fraction,
+                onValueChange = { onSeek((it * duration).toInt()) },
+                enabled = duration > 0 && !isLoading,
+                colors = SliderDefaults.colors(thumbColor = StudioPink, activeTrackColor = StudioPurple)
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(formatTime(position), color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+                Text(formatTime(duration), color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onPlayPause,
+                    enabled = canPreview && !isLoading,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = if (isPlaying) StudioGold else StudioRed)
+                ) {
+                    Text(if (isPlaying) "⏸ إيقاف مؤقت" else "▶ تشغيل", fontWeight = FontWeight.Bold, color = Color.Black)
+                }
+                OutlinedButton(onClick = onStop, enabled = isPlaying || isLoading || position > 0 || duration > 0, modifier = Modifier.weight(1f).height(52.dp)) {
+                    Text("⏹ إيقاف", color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+private fun formatTime(ms: Int): String {
+    val totalSeconds = ms.coerceAtLeast(0) / 1000
+    return String.format(Locale.getDefault(), "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
 }
 
 @Composable
