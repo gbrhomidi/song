@@ -39,4 +39,4 @@ cd cloud-backend
 python -m pytest -q
 ```
 
-يشغّل GitHub Actions في `.github/workflows/build-apk.yml` اختبارات Backend ويبني التطبيق ويرفع APK كأثر وينشره في GitHub Release. APK الموجود في `downloaded-apk/` نسخة محلية فقط؛ تحقق من تطابق Release مع commit المطلوب قبل اعتباره حديثًا.
+يشغّل GitHub Actions في `.github/workflows/build-apk.yml` اختبارات Backend ويبني Release APK مصغرًا عبر R8، ثم يرفعه كأثر وينشره في GitHub Release. أثر CI موقّع بمفتاح debug للاختبار الجانبي لا للنشر الإنتاجي؛ استخدم مفتاح إصدار خاصًا للنشر. تحقق من تطابق Release مع commit المطلوب قبل اعتبار APK حديثًا.

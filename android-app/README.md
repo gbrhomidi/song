@@ -5,8 +5,9 @@
 ## البناء
 
 - JDK 17 وAndroid SDK API 35، الحد الأدنى API 26.
-- افتح مجلد `android-app` في Android Studio أو نفّذ `./gradlew :app:assembleDebug`.
-- يستخدم GitHub Actions إعداد JDK وSDK على Runner لبناء APK مع كل دفع إلى `main`.
+- افتح مجلد `android-app` في Android Studio أو نفّذ `./gradlew :app:assembleDebug` للتطوير.
+- يزيل إصدار Android مكتبة الأيقونات الموسعة غير المستخدمة، ويستخدم R8 لتقليص الشيفرة والموارد. يُبنى إصدار Release بالأمر `./gradlew :app:assembleRelease`.
+- يستخدم GitHub Actions إعداد JDK وSDK على Runner لبناء APK Release مصغر مع كل دفع إلى `main`. يُوقّع المفتاح الافتراضي لأغراض الاختبار والتثبيت الجانبي فقط؛ يلزم مفتاح إصدار خاص للنشر الإنتاجي على Play Store.
 
 ## إعداد الاتصال
 
