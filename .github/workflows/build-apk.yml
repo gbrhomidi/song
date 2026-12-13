@@ -26,14 +26,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: إعداد Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: إعداد Gradle وتخزين الاعتماديات
         uses: gradle/actions/setup-gradle@v4
 
       - name: تثبيت Android SDK 35
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+        run: "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       - name: بناء APK
         working-directory: android-app
