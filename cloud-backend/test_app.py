@@ -1,4 +1,6 @@
 import io
+import json
+import uuid
 import numpy as np
 import soundfile as sf
 from fastapi.testclient import TestClient
@@ -13,39 +15,107 @@ def wav_bytes(sr=22050, seconds=0.25, channels=2):
     a = np.column_stack([x]*channels).astype(np.float32)
     buf = io.BytesIO(); sf.write(buf, a, sr, format="WAV"); return buf.getvalue()
 
+def setup_storage(tmp_path, monkeypatch):
+    sessions, profiles = tmp_path / "sessions", tmp_path / "profiles"
+    sessions.mkdir(exist_ok=True); profiles.mkdir(exist_ok=True)
+    monkeypatch.setattr(backend, "SESSIONS", sessions); monkeypatch.setattr(backend, "PROFILES", profiles)
+    return sessions, profiles
+
+def uploaded_session(tmp_path, monkeypatch):
+    setup_storage(tmp_path, monkeypatch)
+    r = client.post('/upload', files={'file': ('track.wav', wav_bytes(), 'audio/wav')})
+    assert r.status_code == 200, r.text
+    return r.json()["session_id"]
+
 def test_health():
-    r = client.get('/health')
-    assert r.status_code == 200 and r.json()['status'] == 'ok'
+    r = client.get('/health'); assert r.status_code == 200 and r.json()['status'] == 'ok'
 
 def test_upload_analyze_render(tmp_path, monkeypatch):
-    monkeypatch.setattr(backend, 'SESSIONS', tmp_path)
-    up = client.post('/upload', files={'file': ('track.wav', wav_bytes(), 'audio/wav')})
-    assert up.status_code == 200, up.text
-    sid = up.json()['session_id']
+    sid = uploaded_session(tmp_path, monkeypatch)
     analysis = client.get('/analyze', params={'session_id': sid})
     assert analysis.status_code == 200 and analysis.json()['channels'] == 2
     rendered = client.post('/render', json={'session_id': sid, 'format': 'wav', 'normalize': False, 'chorus_voices': 2})
     assert rendered.status_code == 200 and rendered.headers['content-type'].startswith('audio/wav')
+    assert client.get(f'/files/{sid}/render.wav').status_code == 200
+    assert client.get(f'/files/{sid}/../metadata.json').status_code in (400, 404)
+    assert client.get(f'/files/{sid}/source.wav').status_code == 400
 
 def test_invalid_extension_rejected():
-    r = client.post('/upload', files={'file': ('track.exe', b'bad', 'application/octet-stream')})
-    assert r.status_code == 415
+    r = client.post('/upload', files={'file': ('track.exe', b'bad', 'application/octet-stream')}); assert r.status_code == 415
 
 def test_unconfigured_isolation_is_not_claimed_success(tmp_path, monkeypatch):
-    monkeypatch.setattr(backend, 'SESSIONS', tmp_path)
-    monkeypatch.delenv('DEMUCS_COMMAND', raising=False)
-    up = client.post('/upload', files={'file': ('track.wav', wav_bytes(), 'audio/wav')})
-    r = client.post('/isolate', json={'session_id': up.json()['session_id']})
-    assert r.status_code == 503 and 'غير متاح' in r.json()['detail']
+    sid = uploaded_session(tmp_path, monkeypatch); monkeypatch.delenv('DEMUCS_COMMAND', raising=False)
+    r = client.post('/isolate', json={'session_id': sid}); assert r.status_code == 503 and 'غير متاح' in r.json()['detail']
 
-def test_unconfigured_conversion_explicit(tmp_path, monkeypatch):
-    monkeypatch.setattr(backend, 'SESSIONS', tmp_path)
+def test_profile_lifecycle_and_consent(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    denied = client.post('/profiles', json={'name': 'مرجع', 'session_id': sid, 'consent_confirmed': False})
+    assert denied.status_code == 400
+    created = client.post('/profiles', json={'name': 'مرجع', 'session_id': sid, 'consent_confirmed': True, 'model_id': 'rvc-a'})
+    assert created.status_code == 201, created.text
+    p = created.json(); assert uuid.UUID(p['id']) and p['consent_terms_version']
+    assert (backend.PROFILES / p['id'] / p['reference_file']).is_file()
+    listed = client.get('/profiles'); assert listed.status_code == 200 and listed.json()['profiles'][0]['id'] == p['id']
+    assert not (backend.PROFILES / p['id'] / 'reference.wav').read_bytes() == b''
+    assert client.delete('/profiles/not-a-uuid').status_code == 400
+    assert client.delete(f"/profiles/{p['id']}").status_code == 200
+    assert client.get('/profiles').json()['profiles'] == []
+
+def test_profile_requires_input_and_safe_name(tmp_path, monkeypatch):
+    setup_storage(tmp_path, monkeypatch)
+    empty = backend.SESSIONS / 'empty'; empty.mkdir()
+    assert client.post('/profiles', json={'name': '../bad', 'session_id': 'empty', 'consent_confirmed': True}).status_code == 422
+    sid = uploaded_session(tmp_path, monkeypatch)
+    assert client.post('/profiles', json={'name': '   ', 'session_id': sid, 'consent_confirmed': True}).status_code == 422
+
+def test_convert_requires_consent_and_model_mapping(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    p = client.post('/profiles', json={'name': 'test', 'session_id': sid, 'consent_confirmed': True, 'model_id': 'not-mapped'}).json()
+    monkeypatch.setenv('VOICE_CONVERSION_ENGINE', 'rvc'); monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'converter {input} {output} {model}')
+    no = client.post('/convert', json={'session_id': sid, 'profile_id': p['id'], 'consent_confirmed': False})
+    assert no.status_code == 400
+    missing = client.post('/convert', json={'session_id': sid, 'profile_id': p['id'], 'consent_confirmed': True})
+    assert missing.status_code == 503 and 'نموذج RVC' in missing.json()['detail']
+
+def test_convert_template_unknown_placeholder_and_mock_success(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    p = client.post('/profiles', json={'name': 'test', 'session_id': sid, 'consent_confirmed': True}).json()
+    monkeypatch.setenv('VOICE_CONVERSION_ENGINE', 'seedvc')
+    monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'converter {input} {output} {nope}')
+    req = {'session_id': sid, 'profile_id': p['id'], 'consent_confirmed': True}
+    bad = client.post('/convert', json=req); assert bad.status_code == 503
+    monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'converter --input {input} --output {output} --reference {reference} --pitch {pitch}')
+    calls = []
+    class Result: returncode = 0
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs)); sf.write(args[args.index('--output') + 1], np.zeros((8000, 1), np.float32), 22050); return Result()
+    monkeypatch.setattr(backend.subprocess, 'run', fake_run)
+    ok = client.post('/convert', json=req)
+    assert ok.status_code == 200 and ok.json()['session_id'] == sid and ok.json()['file'] == 'converted.wav'
+    assert '--reference' in calls[0][0] and '--input' in calls[0][0]
+
+def test_legacy_convert_session_vocals(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    client.post('/upload-vocals', params={'session_id': sid}, files={'file': ('v.wav', wav_bytes(), 'audio/wav')})
     monkeypatch.delenv('VOICE_CONVERSION_COMMAND', raising=False)
-    up = client.post('/upload', files={'file': ('track.wav', wav_bytes(), 'audio/wav')})
-    sid = up.json()['session_id']
-    client.post('/upload-vocals', params={'session_id': sid}, files={'file': ('vocals.wav', wav_bytes(), 'audio/wav')})
-    r = client.post('/convert', params={'session_id': sid})
-    assert r.status_code == 503 and 'أوزاناً' in r.json()['detail']
+    assert client.post('/convert', params={'session_id': sid}).status_code == 503
+
+def test_session_delete_and_traversal(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    assert client.get('/analyze', params={'session_id': '../profiles'}).status_code == 400
+    assert client.delete('/sessions/../profiles').status_code in (400, 404, 405)
+    assert client.delete(f'/sessions/{sid}').status_code == 200
+
+def test_short_analysis_is_basic_not_500(tmp_path, monkeypatch):
+    sessions, _ = setup_storage(tmp_path, monkeypatch); sid = 'short'; folder = sessions / sid; folder.mkdir()
+    sf.write(folder / 'source.wav', np.zeros((100, 1), np.float32), 22050)
+    r = client.get('/analyze', params={'session_id': sid}); assert r.status_code == 200 and r.json()['analysis_backend'] == 'basic'
+
+def test_render_validation_and_cors_delete(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    assert client.post('/render', content='{"session_id":"' + sid + '","delay":"NaN"}', headers={'content-type': 'application/json'}).status_code == 422
+    response = client.options('/profiles/x', headers={'Origin': 'http://localhost:7860', 'Access-Control-Request-Method': 'DELETE'})
+    assert 'DELETE' in response.headers.get('access-control-allow-methods', '')
 
 def test_dsp_shapes_and_parameter_validation():
     x = np.zeros((12000, 2), np.float32); x[0, :] = .2
@@ -53,3 +123,43 @@ def test_dsp_shapes_and_parameter_validation():
         assert out.ndim == 2 and np.isfinite(out).all()
     import pytest
     with pytest.raises(ValueError): chorus(x, 22050, voices=7)
+
+def test_profile_requires_explicit_consent_and_can_be_deleted(tmp_path, monkeypatch):
+    sessions = tmp_path / "sessions"
+    profiles = tmp_path / "profiles"
+    sessions.mkdir(); profiles.mkdir()
+    monkeypatch.setattr(backend, "SESSIONS", sessions)
+    monkeypatch.setattr(backend, "PROFILES", profiles)
+    upload = client.post('/upload', files={'file': ('reference.wav', wav_bytes(), 'audio/wav')})
+    sid = upload.json()['session_id']
+    denied = client.post('/profiles', json={'session_id': sid, 'name': 'صوت تجريبي', 'consent_confirmed': False})
+    assert denied.status_code == 400
+    created = client.post('/profiles', json={'session_id': sid, 'name': 'صوت تجريبي', 'consent_confirmed': True})
+    assert created.status_code == 201, created.text
+    profile_id = created.json()['id']
+    assert client.get('/profiles').json()['profiles'][0]['name'] == 'صوت تجريبي'
+    assert client.delete(f'/profiles/{profile_id}').status_code == 200
+    assert client.get('/profiles').json()['profiles'] == []
+
+def test_api_authentication_is_enforced_when_configured(monkeypatch):
+    monkeypatch.setenv('API_AUTH_TOKEN', 'test-secret')
+    assert client.get('/health').status_code == 200
+    assert client.get('/profiles').status_code == 401
+    assert client.get('/profiles', headers={'X-API-Key': 'test-secret'}).status_code == 200
+
+def test_model_listing_never_exposes_server_paths(tmp_path, monkeypatch):
+    model = tmp_path / 'voice.pth'; model.write_bytes(b'test')
+    monkeypatch.setenv('RVC_MODEL_DIR', __import__('json').dumps({'voice-a': str(model)}))
+    response = client.get('/models')
+    assert response.status_code == 200
+    assert response.json()['rvc_models'] == ['voice-a']
+    assert str(tmp_path) not in response.text
+
+def test_render_can_mix_uploaded_instrumental(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend, 'SESSIONS', tmp_path)
+    up = client.post('/upload', files={'file': ('track.wav', wav_bytes(), 'audio/wav')})
+    sid = up.json()['session_id']
+    added = client.post('/upload-instrumental', params={'session_id': sid}, files={'file': ('beat.wav', wav_bytes(), 'audio/wav')})
+    assert added.status_code == 200
+    rendered = client.post('/render', json={'session_id': sid, 'input_file': 'source', 'format': 'wav', 'normalize': False, 'instrumental_enabled': True, 'music_gain': .25})
+    assert rendered.status_code == 200 and rendered.headers['content-type'].startswith('audio/wav')

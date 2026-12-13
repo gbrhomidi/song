@@ -1,6 +1,6 @@
 # خدمة معالجة الصوت — FastAPI
 
-Backend عملي لمعالجة ملفات صوتية، يعمل على CPU. يوفر رفعاً آمناً محدود الحجم، تحليلاً أساسياً، مؤثرات DSP وتصدير WAV/MP3. تكامل فصل stems وتحويل الصوت اختياريان ويحتاجان إعداداً وأوزاناً خارجية؛ لا يُفترض توافرهما ولا تُعرض استجابة نجاح بدونهما.
+Backend عملي لمعالجة ملفات صوتية، يعمل على CPU. يوفر رفع جلسات، ملفات مرجعية اختيارية مع سجل موافقة، تحليلاً أساسياً، مؤثرات DSP وتصدير WAV/MP3. تكامل فصل stems وتحويل الصوت اختياريان ويتطلبان إعداداً وأوزاناً مرخصة؛ لا تُعرض استجابة نجاح بدونهما، ولا يُدّعى ضمان مطابقة الهوية.
 
 ## التشغيل محلياً
 
@@ -10,51 +10,70 @@ source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 7860
 ```
-افتح `/docs` لتجربة الواجهة. الحد الافتراضي للرفع 100 MiB ويمكن تغييره عبر `MAX_UPLOAD_BYTES`. الملفات تحفظ في `AUDIO_DATA_DIR` (الافتراضي `/tmp/audio-backend`) ضمن مجلدات جلسات عشوائية؛ التخزين مؤقت، وليس مستودعاً دائماً. أضف سياسة تنظيف دورية للمجلد في تشغيل الإنتاج.
+
+افتح `/docs` لتجربة الواجهة. الحد الافتراضي للرفع 100 MiB ويمكن تغييره عبر `MAX_UPLOAD_BYTES`. تحفظ البيانات تحت `AUDIO_DATA_DIR` (الافتراضي `/tmp/audio-backend`) في `sessions/` و`profiles/`. التخزين مؤقت؛ أضف سياسة احتفاظ/تنظيف دورية مناسبة. الملفات المرجعية بيانات شخصية حساسة: احمِ التخزين والنسخ الاحتياطية، واستخدم الحذف عند طلب المستخدم.
 
 ## المسارات
 
-- `GET /health`: الصحة وما إذا كانت تكاملات اختيارية قد ضُبطت.
-- `POST /upload` multipart `file`: إنشاء جلسة ورفع ملف المصدر.
-- `POST /isolate` JSON `{ "session_id": "...", "fallback_instrumental": false }`: يستخدم Demucs فقط عند ضبط الأمر أدناه. خلاف ذلك يعيد 503 بوضوح. خيار fallback يقدّر instrumental بإلغاء الوسط الستيريو فقط؛ إنه تقدير بدائي وليس فصل مصادر، ولا يكتب stem باسم vocals.
-- `POST /upload-vocals?session_id=...` multipart `file`: رفع vocals يدوي.
-- `GET /analyze?session_id=...`: مدة/قنوات/مستوى أساسي؛ عند تثبيت librosa يضيف pitch median وBPM ومفتاحاً تقريبياً ومركزاً طيفياً. النتائج ليست تحليلاً موسيقياً مضموناً.
-- `POST /convert?session_id=...&pitch_semitones=0`: يتطلب محولاً خارجياً وأوزاناً مرخصة؛ لا يدعي تحويل/استنساخ الصوت في حال غياب الإعداد.
-- `POST /render` JSON: `session_id`, `input_file` (`source` أو `vocals` أو `converted`), `pitch_semitones` (-12..12), `reverb` و`delay` (0..1), `chorus_voices` (0 أو 2..6), `low_db/mid_db/high_db` (-12..12), `normalize`, `format` (`wav`/`mp3`).
+- `GET /health`: الصحة ومؤشرات ضبط التكاملات.
+- `GET /models`: معرفات نماذج RVC المهيأة فعليًا على الخادم (من دون كشف المسارات المحلية).
+- `POST /upload` multipart `file`: إنشاء جلسة ورفع ملف المصدر؛ يعيد `session_id` واسم الملف.
+- `POST /upload-vocals?session_id=...` multipart `file`: رفع vocals يدوي إلى الجلسة.
+- `POST /upload-instrumental?session_id=...` multipart `file`: إضافة الإيقاع/الموسيقى إلى جلسة التسجيل كي يمكن دمجهما في `/render`.
+- `POST /profiles` JSON: `{ "name": "...", "session_id": "...", "consent_confirmed": true, "model_id": "اختياري" }`. يجب تأكيد الموافقة صراحة، وأن تحتوي الجلسة `vocals.wav` أو `source.*`. يخزن المرجع تحت مجلد UUID آمن في `profiles/` مع بيانات وصفية وسجل نسخة الشروط `PROFILE_TERMS_VERSION` (الافتراضي `2026-12-01`). لا يستخرج backend أو يخزن بصمة هوية صوتية.
+- `GET /profiles`: يعيد قائمة البيانات الوصفية فقط، لا بيانات الصوت.
+- `DELETE /profiles/{id}`: يحذف مجلد الملف المرجعي بعد التحقق من UUID والمسار المحلول.
+- `POST /convert` JSON: `{ "session_id": "...", "profile_id": "...", "consent_confirmed": true, "pitch_semitones": 0 }`. يتطلب تسجيل جلسة الإدخال وملفاً مرجعياً وموافقة. يستخدم `vocals.wav` كإدخال إن توفر، وإلا `source.*`. يعيد `session_id` واسم `converted.wav`. صيغة الاستعلام القديمة `POST /convert?session_id=...&pitch_semitones=0` ما زالت تعمل فقط إذا رُفع `vocals.wav`؛ لا تحتاج ملفاً مرجعياً. لا ضمان لمطابقة الهوية أو الأمانة الصوتية.
+- `GET /files/{session_id}/{filename}`: تنزيل أسماء نواتج محددة فقط: `vocals.wav`, `converted.wav`, `instrumental_estimate.wav`, `render.wav`, `render.mp3`.
+- `DELETE /sessions/{id}`: حذف جلسة وملفاتها بأمان.
+- `POST /isolate` JSON `{ "session_id": "...", "fallback_instrumental": false }`: يستخدم Demucs عند ضبطه، وإلا 503. خيار fallback تقدير بدائي بإلغاء الوسط الستيريو، وليس فصلاً للمصادر.
+- `GET /analyze?session_id=...`: معلومات مدة/قنوات ومستويات أساسية؛ تقديرات librosa اختيارية وقد تُستبدل بالنتيجة الأساسية إذا كان التسجيل قصيراً أو تعذر التحليل.
+- `POST /render` JSON: `session_id`, `input_file` (`source` أو `vocals` أو `converted`), `pitch_semitones` (-12..12), `reverb` و`delay` (0..1), `chorus_voices` (0 أو 2..6), `low_db/mid_db/high_db` (-12..12), `normalize`, `instrumental_enabled`, `music_gain` (0..1), `format` (`wav`/`mp3`). يتطلب دمج instrumental وجود ملف في الجلسة.
 
-## التكاملات اختيارية وصريحة
+## إعداد تحويل الصوت
 
-### Demucs
-ثبّت Demucs في image/بيئة مناسبة، وحدد أمر تنفيذي موثوق في `DEMUCS_COMMAND`. تُستبدل `{input}` و`{output}` بالمسارات، وتقسم القيمة إلى argv دون shell. مثال تقريبي بعد تثبيت Demucs:
+الأوامر قوالب يضبطها مسؤول الخادم فقط. تنفذ كوسائط argv مع shell معطل، ولا يقبل API أوامر من المستخدم. المتغيران `VOICE_CONVERSION_ENGINE` و`VOICE_CONVERSION_COMMAND` مطلوبان؛ المحرك المسموح `rvc` أو `seedvc`. المتغيرات المدعومة بالقالب حصراً: `{input}`, `{output}`, `{pitch}`, `{reference}`, `{model}`. أي placeholder غير معروف يجعل الطلب يفشل مغلقاً بـ503. استخدم مسارات تنفيذ وأوزاناً موثوقة.
+
+مثال قالب Seed-VC شكلي؛ طابق الأعلام مع CLI الموثوق لديك، ولا يُثبت المشروع أو الأوزان تلقائياً:
+
+```sh
+VOICE_CONVERSION_ENGINE=seedvc
+VOICE_CONVERSION_COMMAND="python /opt/seedvc-adapter/infer.py --source {input} --target {reference} --output {output} --pitch {pitch}"
+```
+
+يستخدم Seed-VC المرجع الصوتي إن كان CLI المحدد يدعم التهيئة بمرجع. تختلف أعلام الإصدارات، ويجب تكييف adapter إدارياً.
+
+RVC غالباً يعتمد checkpoint مدرباً لكل متحدث؛ ليس تحويلاً عاماً zero-shot. يلزم checkpoint مستقل تملك حق استخدامه، ويحدد الملف المرجعي `model_id` كمعرف منطقي لا كمسار. يضبط المسؤول خريطة allow-list في JSON؛ لا يقبل الخادم مساراً من العميل:
+
+```sh
+VOICE_CONVERSION_ENGINE=rvc
+RVC_MODEL_DIR='{"artist-a":"/opt/models/artist-a.pth"}'
+VOICE_CONVERSION_COMMAND="python /opt/rvc-adapter/infer.py --input {input} --output {output} --model {model} --pitch {pitch}"
+```
+
+يجب أن يشير كل معرف إلى checkpoint موجود. يفشل RVC مغلقاً إذا غاب المعرف أو الخريطة أو الملف. تأكد أن adapter لا يفسر أي حقل عميل كأمر أو مسار. مهلة التحويل `CONVERSION_TIMEOUT` بالثواني.
+
+## Demucs
+
+ثبّت Demucs في صورة/بيئة مناسبة، وحدد أمرًا إدارياً موثوقاً في `DEMUCS_COMMAND`، باستخدام `{input}` و`{output}` فقط. مثال تقريبي:
 
 ```sh
 DEMUCS_COMMAND="demucs --two-stems=vocals -o {output} {input}"
 ```
-الـadapter يتوقع ملفاً باسم `vocals.*` تحت مجلد الإخراج؛ عدّل الأمر/adapter إذا اختلفت بنية الإصدار. لا تثبت أو تشغل أوامر من المستخدمين عبر هذه المتغيرات.
 
-### Seed-VC / RVC
-جهّز محولاً مرخصاً وأوزاناً مناسبة بنفسك، ثم اضبط `VOICE_CONVERSION_COMMAND` على CLI معروف موثوق، يستخدم `{input}` و`{output}` و`{pitch}`. مثال شكلي فقط:
-
-```sh
-VOICE_CONVERSION_COMMAND="python /opt/voice-adapter/infer.py --input {input} --output {output} --f0-up-key {pitch}"
-```
-صيغة الأعلام تختلف بين المشاريع/الإصدارات؛ هذا ليس تثبيتاً أو ادعاء توافق جاهز. يجب أن ينتج الأمر الملف المحدد `converted.wav`. تُضبط مهلة كل تكامل عبر `DEMUCS_TIMEOUT` أو `CONVERSION_TIMEOUT` بالثواني.
+يتوقع adapter ملفاً باسم `vocals.*` تحت مجلد الإخراج. لا تمرر أوامر المستخدمين أو بياناتهم إلى قالب التنفيذ. تضبط المهلة عبر `DEMUCS_TIMEOUT`.
 
 ## القدرات والقيود
 
-المؤثرات الأساسية مبنية على NumPy/SciPy: EQ ثلاثي النطاق، reverb/delay/chorus (2–6 أصوات افتراضية)، تحديد الطبقة عبر librosa اختيارياً، تطبيع -14 LUFS إذا توفر pyloudnorm، مع احتياط RMS غير مكافئ لقياس LUFS. MP3 يعتمد على ffmpeg. الملف الصوتي الطويل محدود بـ30 دقيقة. ليس هذا mastering احترافياً أو ضماناً لمستوى صوتي/جودة بعينها.
+المؤثرات الأساسية مبنية على NumPy/SciPy: EQ ثلاثي النطاق، reverb/delay/chorus، تغيير طبقة عبر librosa اختيارياً، وتطبيع صوتي. MP3 يعتمد على ffmpeg. الملفات محدودة بـ30 دقيقة. ليس هذا mastering احترافياً أو ضماناً لجودة بعينها.
 
-## النشر على Hugging Face Spaces
+## الأمان والنشر
 
-أنشئ Space بنوع Docker واختر CPU، وارفع ملفات المشروع. المنفذ الافتراضي 7860. `Dockerfile` يثبت ffmpeg وlibsndfile ويفعل المكتبات الاختيارية؛ نموذج CPU يستهلك ذاكرة ووقتاً ملحوظين، وعمليات Demucs/RVC الثقيلة غالباً تتطلب موارد/صورة مخصصة.
+يمكن تفعيل بوابة مفتاح بسيطة للخادم بتعيين `API_AUTH_TOKEN`؛ عند ضبطه تتطلب كل المسارات باستثناء `/health` ترويسة `X-API-Key`. يدخل المستخدم المفتاح في التطبيق، ولا يُحفظ محليًا. من دون هذا المتغير تكون الواجهة بلا مصادقة، لذا لا تنشرها علنًا. هذا المفتاح المشترك حل أولي وليس نظام هوية/حصص متكاملًا؛ للنشر الفعلي استخدم reverse proxy بمصادقة مناسبة وحدود معدل وحصص وTLS وسجلات وتنظيف. CORS ليس بديلاً عن المصادقة؛ اضبط `CORS_ORIGINS` إلى أصول محددة. لا توجد حصص تخزين تلقائية؛ راقب `AUDIO_DATA_DIR` وأضف تنظيفاً وفق سياسة واضحة.
 
-## تشغيل Colab مع ngrok
+للنشر على Hugging Face Spaces: استخدم Docker، المنفذ 7860. قد تتطلب تكاملات Demucs/RVC موارد وصورة مخصصة. في Colab مع ngrok، الرابط عام ما لم تضف بوابة؛ استخدم للتجارب فقط ولا تضع رموزاً في مستودع عام.
 
-افتح `Google_Colab_Server.ipynb`، ضع رمز ngrok في Colab Secrets باسم `NGROK_AUTHTOKEN` أو أدخله في الخلية بشكل خاص. لا تضع الرمز في مستودع عام. الرابط العام يتيح الوصول للخدمة؛ استخدمه للتجربة فقط ولا ترفع بيانات حساسة.
-
-## الحقوق والخصوصية والسلامة
-
-ارفع فقط مواد تملكها أو لديك ترخيصاً صريحاً لمعالجتها. لا تقلّد أو تحوّل صوت شخص حقيقي دون موافقته الصريحة، ولا تستخدم النتائج للخداع أو انتحال الهوية أو الاحتيال. تقنيات تحويل الصوت لا تضمن مطابقة الهوية بنسبة 100%، وقد تنتج تشويهاً أو صفات غير متوقعة. المستخدم مسؤول عن حقوق التسجيل والأداء والخصوصية والقانون المحلي. لا توجد مصادقة مستخدم مدمجة؛ لا تعرض الخدمة علناً دون بوابة مصادقة، حدود معدل، حصص تخزين، مراقبة وتنظيف آمن للملفات. اضبط `CORS_ORIGINS` إلى قائمة أصول محددة مفصولة بفواصل، ولا تستخدم wildcard مع اعتماديات.
+ارفع فقط مواد تملكها أو لديك ترخيص صريح لمعالجتها، ولا تحوّل صوت شخص حقيقي دون موافقته. لا تستخدم النتائج للخداع أو انتحال الهوية أو الاحتيال. لا يضمن تحويل الصوت مطابقة الهوية.
 
 ## الاختبار
 

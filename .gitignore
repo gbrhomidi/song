@@ -4,6 +4,7 @@
 local.properties
 *.iml
 .idea/
+downloaded-apk/
 
 # Python
 __pycache__/
