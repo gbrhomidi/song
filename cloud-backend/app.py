@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, uuid, shutil, subprocess, shlex, math
+import json, os, uuid, shutil, subprocess, shlex, math, logging, time
 import hmac
 from pathlib import Path
 from typing import Optional
@@ -18,6 +18,8 @@ MAX_UPLOAD = int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
 ALLOWED = {".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
 PROFILE_TERMS_VERSION = os.getenv("PROFILE_TERMS_VERSION", "2026-12-01")
 app = FastAPI(title="خدمة معالجة الصوت", version="1.1.0", description="واجهة لمعالجة ملفات صوت يملك المستخدم حق استخدامها")
+logger = logging.getLogger("uvicorn.error")
+conversion_runtime_verified = False
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:7860").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["*"])
 
@@ -72,9 +74,38 @@ def metadata(pid: str) -> dict:
     try: return json.loads((p / "metadata.json").read_text(encoding="utf-8"))
     except (OSError, ValueError): raise HTTPException(500, "تعذرت قراءة بيانات الملف الصوتي")
 
+def conversion_diagnostics() -> dict:
+    engine = os.getenv("VOICE_CONVERSION_ENGINE", "").strip().lower()
+    template = os.getenv("VOICE_CONVERSION_COMMAND", "").strip()
+    command_executable = False
+    try:
+        args = shlex.split(template)
+        if args:
+            executable = args[0]
+            command_executable = (Path(executable).is_file() and os.access(executable, os.X_OK)) if os.path.sep in executable else shutil.which(executable) is not None
+    except ValueError:
+        pass
+    try:
+        mapping = json.loads(os.getenv("RVC_MODEL_DIR", "{}"))
+        if not isinstance(mapping, dict): mapping = {}
+    except (TypeError, ValueError):
+        mapping = {}
+    model_ids = sorted(k for k, v in mapping.items() if isinstance(k, str) and isinstance(v, str) and Path(v).is_file())
+    engine_valid = engine in {"rvc", "seedvc"}
+    configuration_valid = engine_valid and command_executable and (engine != "rvc" or bool(model_ids))
+    return {"engine": engine, "command_configured": bool(template), "command_executable": command_executable,
+            "model_ids": model_ids, "configuration_valid": configuration_valid}
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "message": "الخدمة تعمل", "demucs_configured": bool(os.getenv("DEMUCS_COMMAND")), "conversion_configured": bool(os.getenv("VOICE_CONVERSION_COMMAND")), "api_key_required": bool(os.getenv("API_AUTH_TOKEN"))}
+    diagnostics = conversion_diagnostics()
+    logger.info("Conversion preflight: engine=%s command_configured=%s executable_available=%s rvc_models=%d configuration_valid=%s runtime_verified=%s",
+                diagnostics["engine"] or "unset", diagnostics["command_configured"], diagnostics["command_executable"], len(diagnostics["model_ids"]), diagnostics["configuration_valid"], conversion_runtime_verified)
+    return {"status": "ok", "message": "الخدمة تعمل", "demucs_configured": bool(os.getenv("DEMUCS_COMMAND")),
+            "conversion_configured": diagnostics["command_configured"], "conversion_engine": diagnostics["engine"] or None,
+            "conversion_command_available": diagnostics["command_executable"], "rvc_model_count": len(diagnostics["model_ids"]),
+            "conversion_configuration_valid": diagnostics["configuration_valid"], "conversion_runtime_verified": conversion_runtime_verified,
+            "api_key_required": bool(os.getenv("API_AUTH_TOKEN"))}
 
 @app.middleware("http")
 async def require_api_key(request: Request, call_next):
@@ -87,12 +118,10 @@ async def require_api_key(request: Request, call_next):
 
 @app.get("/models")
 def configured_models():
-    try:
-        mapping = json.loads(os.getenv("RVC_MODEL_DIR", "{}"))
-        if not isinstance(mapping, dict): mapping = {}
-    except (TypeError, ValueError): mapping = {}
-    ids = sorted(k for k, v in mapping.items() if isinstance(k, str) and isinstance(v, str) and Path(v).is_file())
-    return {"rvc_models": ids, "seedvc_reference_mode": bool(os.getenv("VOICE_CONVERSION_COMMAND")), "message": "تُعرض المعرفات المهيأة على الخادم فقط؛ لا تُحمّل أوزان من التطبيق"}
+    diagnostics = conversion_diagnostics()
+    return {"rvc_models": diagnostics["model_ids"], "seedvc_reference_mode": diagnostics["engine"] == "seedvc" and diagnostics["command_configured"],
+            "conversion_engine": diagnostics["engine"] or None, "conversion_configuration_valid": diagnostics["configuration_valid"],
+            "message": "تُعرض المعرفات المهيأة على الخادم فقط؛ لا تُحمّل أوزان من التطبيق"}
 
 @app.post("/upload")
 async def upload_source(file: UploadFile = File(...)):
@@ -208,6 +237,7 @@ def conversion_template(template: str, values: dict) -> list[str]:
 
 @app.post("/convert")
 def convert(req: Optional[ConvertRequest] = None, session_id: Optional[str] = Query(None), pitch_semitones: float = Query(0, ge=-12, le=12)):
+    global conversion_runtime_verified
     # Legacy query form remains accepted only for the historical session+vocals workflow.
     if req is None:
         if not session_id: raise HTTPException(422, "session_id مطلوب")
@@ -241,12 +271,28 @@ def convert(req: Optional[ConvertRequest] = None, session_id: Optional[str] = Qu
         if not model_path or not Path(model_path).is_file(): raise HTTPException(503, "نموذج RVC المحدد غير مهيأ على الخادم")
     elif not reference.is_file(): raise HTTPException(503, "مرجع Seed-VC غير موجود")
     output = folder / "converted.wav"
+    output.unlink(missing_ok=True)
     vals = {"input": str(input_path if req else vocals), "output": str(output), "pitch": str(pitch), "reference": str(reference), "model": model_path}
     args = conversion_template(template, vals)
-    try: run = subprocess.run(args, capture_output=True, text=True, timeout=int(os.getenv("CONVERSION_TIMEOUT", "1800")))
-    except (OSError, subprocess.TimeoutExpired) as e: raise HTTPException(503, f"تعذر تشغيل محول الصوت: {e}")
-    if run.returncode != 0 or not output.is_file(): raise HTTPException(502, "فشل محول الصوت؛ لا يوجد ناتج صالح")
-    load_audio(output)
+    timeout = int(os.getenv("CONVERSION_TIMEOUT", "1800"))
+    started = time.monotonic()
+    logger.info("Starting voice conversion: engine=%s", engine)
+    try: run = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("Voice conversion process did not complete: engine=%s error_type=%s", engine, type(e).__name__)
+        output.unlink(missing_ok=True)
+        raise HTTPException(503, f"تعذر تشغيل محول الصوت: {e}")
+    if run.returncode != 0 or not output.is_file():
+        logger.error("Voice conversion returned no valid output: engine=%s returncode=%d output_exists=%s", engine, run.returncode, output.is_file())
+        output.unlink(missing_ok=True)
+        raise HTTPException(502, "فشل محول الصوت؛ لا يوجد ناتج صالح")
+    try: load_audio(output)
+    except HTTPException:
+        logger.error("Voice conversion output failed audio validation: engine=%s", engine)
+        output.unlink(missing_ok=True)
+        raise
+    logger.info("Voice conversion completed: engine=%s elapsed_seconds=%.2f", engine, time.monotonic() - started)
+    conversion_runtime_verified = True
     return {"session_id": folder.name, "message": "اكتمل التحويل عبر المحول المهيأ؛ لا يوجد ضمان لمطابقة الهوية أو الأمانة الصوتية", "file": output.name}
 
 @app.get("/files/{session_id}/{filename}")

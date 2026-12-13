@@ -20,6 +20,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -341,9 +342,13 @@ class StudioViewModel : ViewModel() {
             try {
                 val list = withContext(Dispatchers.IO) { json("/profiles").optJSONArray("profiles") ?: JSONArray() }
                 val models = withContext(Dispatchers.IO) { json("/models").optJSONArray("rvc_models") ?: JSONArray() }
-                val ps = (0 until list.length()).mapNotNull { i -> list.optJSONObject(i)?.let { Profile(it.optString("profile_id", it.optString("id")), it.optString("name"), it.optString("kind", it.optString("model_id"))) } }
+                val ps = (0 until list.length()).mapNotNull { i ->
+                    list.optJSONObject(i)?.let { Profile(it.optString("profile_id", it.optString("id")), it.optString("name"), it.optString("kind", it.optString("model_id"))) }
+                        ?.takeIf { it.id.isNotBlank() }
+                }
                 val ms = (0 until models.length()).mapNotNull { models.optString(it).takeIf(String::isNotBlank) }
-                state = state.copy(profiles = ps, rvcModels = ms, status = "تم تحديث الملفات والنماذج المتاحة.")
+                val selected = state.selected.takeIf { id -> ps.any { it.id == id } } ?: ps.singleOrNull()?.id.orEmpty()
+                state = state.copy(profiles = ps, rvcModels = ms, selected = selected, status = if (selected.isNotBlank()) "تم تحديث الملفات؛ الصوت المحدد: ${ps.first { it.id == selected }.name}." else "تم تحديث الملفات؛ اختر الصوت المطلوب من القائمة.")
             } catch (e: Exception) { state = state.copy(status = "تعذر تحميل الملفات الشخصية أو النماذج: ${e.message}") }
         }
     }
@@ -455,10 +460,16 @@ class StudioViewModel : ViewModel() {
 
     private fun uploadAndConvert() {
         val f = recordingFile ?: return fail("ملف التسجيل غير موجود.")
-        val profile = state.selected
+        val profile = state.profiles.firstOrNull { it.id == state.selected }?.id
+            ?: state.profiles.singleOrNull()?.id
+        if (profile.isNullOrBlank()) {
+            val reason = if (state.profiles.isEmpty()) "لم تُحمّل ملفات الأصوات من الخادم؛ اضغط «تحديث» ثم أعد المحاولة." else "اختر صوت الفنان المطلوب من قائمة ملفات الخادم ثم أعد المحاولة."
+            state = state.copy(lastConversionError = reason, status = reason)
+            return
+        }
+        if (state.selected != profile) state = state.copy(selected = profile)
         runTask("جارٍ رفع التسجيل وطلب التحويل...") {
             try {
-                require(profile.isNotBlank()) { "اختر ملفًا شخصيًا صالحًا من الخادم قبل التحويل." }
                 val s = state
                 val sess = withContext(Dispatchers.IO) { upload(Uri.fromFile(f), "/upload") }.optString("session_id")
                 require(sess.isNotBlank()) { "لم يُرجع الخادم session_id للتسجيل." }
@@ -488,9 +499,14 @@ class StudioViewModel : ViewModel() {
         }
     }
 
+    fun retryConversion() {
+        if (!state.takeReady || state.recording) return fail("سجّل مقطعًا وأوقف التسجيل أولًا لإعادة التحويل.")
+        uploadAndConvert()
+    }
+
     fun render(context: Context) {
         val converted = state.converted
-        if (converted.isBlank()) return localExport(context)
+        if (converted.isBlank()) return fail("لا يوجد ناتج تحويل صالح لتطبيق المازج؛ أعد محاولة التحويل أو اختر حفظ التسجيل الخام فقط.")
         runTask("جارٍ تطبيق المازج السحابي...") {
             val s = state
             val voices = s.chorus.toInt().let { if (it < 2) 0 else it.coerceAtMost(6) }
@@ -498,9 +514,11 @@ class StudioViewModel : ViewModel() {
             val bytes = withContext(Dispatchers.IO) { val c = request("/render", "POST", body); try { c.inputStream.use { it.readBytes() } } finally { c.disconnect() } }
             require(bytes.size > 44) { "استجابة الرندر فارغة أو غير صالحة." }
             val saved = withContext(Dispatchers.IO) { save(context, bytes, "songstudio_${System.currentTimeMillis()}.wav", "audio/wav") }
-            state = state.copy(status = "تم حفظ المزيج المحوّل والمؤثرات في مجلد Music/SongStudio: $saved")
+            state = state.copy(status = "تم حفظ المزيج المحوّل والمؤثرات في مجلد الموسيقى باسم: $saved")
         }
     }
+
+    fun exportRaw(context: Context) = localExport(context)
 
     private fun localExport(context: Context) {
         val file = recordingFile ?: return fail("سجّل مقطعًا أولًا.")
@@ -508,7 +526,7 @@ class StudioViewModel : ViewModel() {
             val bytes = withContext(Dispatchers.IO) { file.readBytes() }
             val saved = withContext(Dispatchers.IO) { save(context, bytes, "songstudio_dry_${System.currentTimeMillis()}.wav", "audio/wav") }
             val reason = state.lastConversionError.takeIf(String::isNotBlank)?.let { "سبب تعذر التحويل: $it. " }.orEmpty()
-            state = state.copy(status = "${reason}حُفظ التسجيل الخام فقط في Music/SongStudio: $saved. لم يُطبق تحويل الملف الصوتي أو أي مؤثرات.")
+            state = state.copy(status = "${reason}حُفظ التسجيل الخام فقط في مجلد الموسيقى، داخل مجلد استوديو الأغاني، باسم «$saved». لم يُطبق تحويل الملف الصوتي أو أي مؤثرات.")
         }
     }
 
@@ -520,7 +538,7 @@ class StudioViewModel : ViewModel() {
             put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
         }
         val uri = ctx.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: error("تعذر إنشاء ملف في MediaStore")
-        try { ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("تعذرت كتابة الملف"); return "$relativePath/$name" }
+        try { ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("تعذرت كتابة الملف"); return name }
         catch (e: Exception) { ctx.contentResolver.delete(uri, null, null); throw e }
     }
 
@@ -572,8 +590,9 @@ private fun Screen(vm: StudioViewModel = viewModel()) {
                 TextButton(onClick = vm::refreshProfiles) { Text("تحديث", color = StudioPink) }
             }
             if (ui.profiles.isEmpty()) Text("لا توجد ملفات محملة؛ حدّث القائمة عند اتصال الخادم.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+            else Text(if (ui.selected.isNotBlank()) "الصوت المحدد للتحويل: ${ui.profiles.firstOrNull { it.id == ui.selected }?.name ?: "غير معروف"}" else "اضغط على اسم الفنان لاختياره للتحويل.", color = StudioGold, style = MaterialTheme.typography.bodySmall)
             ui.profiles.forEach { p ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().clickable { vm.selectProfile(p.id) }, verticalAlignment = Alignment.CenterVertically) {
                     RadioButton(ui.selected == p.id, { vm.selectProfile(p.id) }, colors = RadioButtonDefaults.colors(selectedColor = StudioPink))
                     Column(Modifier.weight(1f)) { Text(p.name, color = Color.White); Text("${p.kind} · ${p.id}", style = MaterialTheme.typography.bodySmall, color = Color.Gray) }
                     TextButton(onClick = { vm.deleteProfile(p.id) }) { Text("حذف", color = Color.Red) }
@@ -631,6 +650,14 @@ private fun Screen(vm: StudioViewModel = viewModel()) {
                 Button(onClick = { if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) vm.startRecording(ctx, true) else mic.launch(Manifest.permission.RECORD_AUDIO) }, enabled = !ui.busy, modifier = Modifier.fillMaxWidth().height(56.dp), colors = ButtonDefaults.buttonColors(containerColor = StudioRed)) { Text("● بدء التسجيل  •  WAV 48kHz", fontWeight = FontWeight.Bold) }
             }
             Text("تسجيل أحادي WAV بمعدل 48 kHz؛ عند الإيقاف يبدأ الرفع ثم التحويل تلقائياً.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+            if (ui.takeReady && ui.converted.isBlank()) {
+                Button(
+                    onClick = vm::retryConversion,
+                    enabled = !ui.busy && !ui.recording && ui.selected.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioPurple)
+                ) { Text("إعادة تحويل التسجيل الحالي بالصوت المحدد") }
+            }
         }
 
         StudioSection(title = "المعاينة قبل التصدير", icon = "🎧") {
@@ -700,7 +727,11 @@ private fun Screen(vm: StudioViewModel = viewModel()) {
                 Text("تطبيع مستوى الصوت", color = Color.White)
             }
             Text("إذا لم يتوفر النموذج أو فشل التحويل، يُوضح التطبيق ذلك ويتيح تصديراً جافاً للتسجيل فقط.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-            Button(onClick = { vm.render(ctx) }, enabled = !ui.busy && !ui.recording && ui.takeReady, modifier = Modifier.fillMaxWidth().height(60.dp), colors = ButtonDefaults.buttonColors(containerColor = StudioGold, contentColor = Color.Black)) { Text("⬇ تطبيق المازج وحفظ WAV", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp) }
+            if (ui.converted.isNotBlank()) {
+                Button(onClick = { vm.render(ctx) }, enabled = !ui.busy && !ui.recording && ui.takeReady, modifier = Modifier.fillMaxWidth().height(60.dp), colors = ButtonDefaults.buttonColors(containerColor = StudioGold, contentColor = Color.Black)) { Text("⬇ تطبيق المازج على الصوت المحوّل وحفظ WAV", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp) }
+            } else if (ui.takeReady) {
+                Button(onClick = { vm.exportRaw(ctx) }, enabled = !ui.busy && !ui.recording, modifier = Modifier.fillMaxWidth().height(60.dp), colors = ButtonDefaults.buttonColors(containerColor = StudioGold, contentColor = Color.Black)) { Text("حفظ التسجيل الخام فقط دون تحويل أو مؤثرات", fontWeight = FontWeight.Bold) }
+            }
         }
 
         Card(colors = CardDefaults.cardColors(containerColor = StudioCard), shape = RoundedCornerShape(16.dp)) {

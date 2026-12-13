@@ -1,13 +1,22 @@
 import io
 import json
+import os
 import uuid
+from pathlib import Path
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 import app as backend
 from dsp_mastering import chorus, delay, eq_3band, reverb
 
 client = TestClient(backend.app)
+
+@pytest.fixture(autouse=True)
+def reset_runtime_conversion_status():
+    backend.conversion_runtime_verified = False
+    yield
+    backend.conversion_runtime_verified = False
 
 def wav_bytes(sr=22050, seconds=0.25, channels=2):
     t = np.arange(int(sr*seconds))/sr
@@ -29,6 +38,20 @@ def uploaded_session(tmp_path, monkeypatch):
 
 def test_health():
     r = client.get('/health'); assert r.status_code == 200 and r.json()['status'] == 'ok'
+    assert r.json()['conversion_runtime_verified'] is False
+
+def test_health_reports_rvc_configuration_without_leaking_model_paths(tmp_path, monkeypatch):
+    model = tmp_path / 'permitted-checkpoint.pth'; model.write_bytes(b'checkpoint-placeholder-for-preflight-only')
+    monkeypatch.setenv('VOICE_CONVERSION_ENGINE', 'rvc')
+    monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'python3 /opt/rvc-adapter/infer.py --input {input} --output {output} --model {model}')
+    monkeypatch.setenv('RVC_MODEL_DIR', json.dumps({'authorized-test-voice': str(model)}))
+    response = client.get('/health')
+    assert response.status_code == 200
+    info = response.json()
+    assert info['conversion_configuration_valid'] is True
+    assert info['conversion_engine'] == 'rvc' and info['rvc_model_count'] == 1
+    assert info['conversion_runtime_verified'] is False
+    assert str(tmp_path) not in response.text and 'permitted-checkpoint.pth' not in response.text
 
 def test_upload_analyze_render(tmp_path, monkeypatch):
     sid = uploaded_session(tmp_path, monkeypatch)
@@ -95,6 +118,52 @@ def test_convert_template_unknown_placeholder_and_mock_success(tmp_path, monkeyp
     preview = client.get(f"/files/{sid}/converted.wav")
     assert preview.status_code == 200 and preview.headers['content-type'].startswith('audio/wav') and len(preview.content) > 44
     assert '--reference' in calls[0][0] and '--input' in calls[0][0]
+
+@pytest.mark.integration
+def test_real_rvc_conversion_with_installed_engine_and_checkpoint(tmp_path, monkeypatch):
+    """Runs the configured RVC subprocess against a real checkpoint and authorized WAV sample."""
+    if os.getenv("VOICE_CONVERSION_ENGINE", "").strip().lower() != "rvc":
+        pytest.skip("Set VOICE_CONVERSION_ENGINE=rvc to run the real RVC integration test")
+    command = os.getenv("VOICE_CONVERSION_COMMAND", "").strip()
+    model_id = os.getenv("RVC_INTEGRATION_MODEL_ID", "").strip()
+    sample_value = os.getenv("RVC_INTEGRATION_INPUT", "").strip()
+    if not command or not model_id or not sample_value:
+        pytest.skip("Set VOICE_CONVERSION_COMMAND, RVC_INTEGRATION_MODEL_ID, and RVC_INTEGRATION_INPUT for a real run")
+
+    try:
+        model_map = json.loads(os.getenv("RVC_MODEL_DIR", "{}"))
+    except ValueError as exc:
+        pytest.fail(f"RVC_MODEL_DIR is not valid JSON: {exc}")
+    model_path = Path(model_map.get(model_id, ""))
+    sample_path = Path(sample_value)
+    assert model_path.is_file(), f"RVC checkpoint is missing for configured model id: {model_id}"
+    assert sample_path.is_file(), "RVC integration WAV input does not exist"
+    assert sample_path.suffix.lower() == ".wav", "RVC integration sample must be WAV"
+
+    setup_storage(tmp_path, monkeypatch)
+    headers = {"X-API-Key": os.environ["API_AUTH_TOKEN"]} if os.getenv("API_AUTH_TOKEN") else {}
+    uploaded = client.post("/upload", files={"file": (sample_path.name, sample_path.read_bytes(), "audio/wav")}, headers=headers)
+    assert uploaded.status_code == 200, uploaded.text
+    session_id = uploaded.json()["session_id"]
+    profile_response = client.post("/profiles", json={
+        "name": "RVC integration test",
+        "session_id": session_id,
+        "consent_confirmed": True,
+        "model_id": model_id,
+    }, headers=headers)
+    assert profile_response.status_code == 201, profile_response.text
+
+    converted = client.post("/convert", json={
+        "session_id": session_id,
+        "profile_id": profile_response.json()["id"],
+        "consent_confirmed": True,
+        "pitch_semitones": 0,
+    }, headers=headers)
+    assert converted.status_code == 200, converted.text
+    output = client.get(f"/files/{session_id}/converted.wav", headers=headers)
+    assert output.status_code == 200 and output.headers["content-type"].startswith("audio/wav")
+    assert len(output.content) > 44
+    assert client.get("/health").json()["conversion_runtime_verified"] is True
 
 def test_legacy_convert_session_vocals(tmp_path, monkeypatch):
     sid = uploaded_session(tmp_path, monkeypatch)
