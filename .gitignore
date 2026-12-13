@@ -1,0 +1,30 @@
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Audio and model data
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.pth
+*.pt
+*.safetensors
+uploads/
+outputs/
+
+# Secrets
+.env
+.env.*
+!.env.example

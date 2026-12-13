@@ -1,0 +1,12 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+numpy==1.26.4
+scipy==1.15.2
+soundfile==0.13.1
+pydantic==2.10.6
+# Optional feature set: remove if image size/deployment constraints require lean mode.
+librosa==0.10.2.post1
+pyloudnorm==0.1.1
+pytest==8.3.5
+httpx==0.28.1
