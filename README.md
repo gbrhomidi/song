@@ -39,4 +39,4 @@ cd cloud-backend
 python -m pytest -q
 ```
 
-سير عمل GitHub Actions في `.github/workflows/build-apk.yml` يبني التطبيق؛ APK سابق محفوظ في `downloaded-apk/` لا يمثل بالضرورة آخر تغييرات المصدر. يلزم نجاح تشغيل CI على commit النهائي قبل اعتبار APK حديثًا.
+يشغّل GitHub Actions في `.github/workflows/build-apk.yml` اختبارات Backend ويبني التطبيق ويرفع APK كأثر وينشره في GitHub Release. APK الموجود في `downloaded-apk/` نسخة محلية فقط؛ تحقق من تطابق Release مع commit المطلوب قبل اعتباره حديثًا.

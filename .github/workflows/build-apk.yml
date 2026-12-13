@@ -13,6 +13,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  backend-tests:
+    name: اختبارات FastAPI
+    runs-on: ubuntu-latest
+    steps:
+      - name: جلب المصدر
+        uses: actions/checkout@v4
+
+      - name: إعداد Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: cloud-backend/requirements.txt
+
+      - name: تثبيت اعتماديات Backend
+        working-directory: cloud-backend
+        run: python -m pip install -r requirements.txt
+
+      - name: تشغيل الاختبارات
+        working-directory: cloud-backend
+        run: python -m pytest -q
+
   build:
     name: بناء تطبيق Android
     runs-on: ubuntu-latest
