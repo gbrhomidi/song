@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sys
 import uuid
 from pathlib import Path
 import numpy as np
@@ -45,6 +46,8 @@ def test_health_reports_rvc_configuration_without_leaking_model_paths(tmp_path, 
     monkeypatch.setenv('VOICE_CONVERSION_ENGINE', 'rvc')
     monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'python3 /opt/rvc-adapter/infer.py --input {input} --output {output} --model {model}')
     monkeypatch.setenv('RVC_MODEL_DIR', json.dumps({'authorized-test-voice': str(model)}))
+    monkeypatch.delenv('RVC_APPLIO_ROOT', raising=False)
+    monkeypatch.delenv('RVC_APPLIO_PYTHON', raising=False)
     response = client.get('/health')
     assert response.status_code == 200
     info = response.json()
@@ -52,6 +55,21 @@ def test_health_reports_rvc_configuration_without_leaking_model_paths(tmp_path, 
     assert info['conversion_engine'] == 'rvc' and info['rvc_model_count'] == 1
     assert info['conversion_runtime_verified'] is False
     assert str(tmp_path) not in response.text and 'permitted-checkpoint.pth' not in response.text
+
+def test_health_does_not_claim_applio_ready_without_installed_engine(tmp_path, monkeypatch):
+    model = tmp_path / 'authorized.pth'; model.write_bytes(b'checkpoint-placeholder-for-preflight-only')
+    monkeypatch.setenv('VOICE_CONVERSION_ENGINE', 'rvc')
+    monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'python3 /app/rvc_applio_adapter.py --input {input} --output {output} --model {model} --pitch {pitch}')
+    monkeypatch.setenv('RVC_MODEL_DIR', json.dumps({'authorized-test-voice': str(model)}))
+    monkeypatch.setenv('RVC_APPLIO_ROOT', str(tmp_path / 'Applio-not-installed'))
+    monkeypatch.setenv('RVC_APPLIO_PYTHON', sys.executable)
+
+    info = client.get('/health').json()
+
+    assert info['rvc_applio_adapter_selected'] is True
+    assert info['rvc_applio_available'] is False
+    assert info['conversion_configuration_valid'] is False
+    assert str(tmp_path) not in client.get('/health').text
 
 def test_upload_analyze_render(tmp_path, monkeypatch):
     sid = uploaded_session(tmp_path, monkeypatch)
@@ -100,6 +118,28 @@ def test_convert_requires_consent_and_model_mapping(tmp_path, monkeypatch):
     missing = client.post('/convert', json={'session_id': sid, 'profile_id': p['id'], 'consent_confirmed': True})
     assert missing.status_code == 503 and 'نموذج RVC' in missing.json()['detail']
 
+def test_rvc_model_mapping_passes_checkpoint_and_matching_index(tmp_path, monkeypatch):
+    sid = uploaded_session(tmp_path, monkeypatch)
+    p = client.post('/profiles', json={'name': 'test', 'session_id': sid, 'consent_confirmed': True, 'model_id': 'test-voice'}).json()
+    model = tmp_path / 'voice.pth'; model.write_bytes(b'checkpoint-placeholder')
+    index = tmp_path / 'voice.index'; index.write_bytes(b'index-placeholder')
+    monkeypatch.setenv('VOICE_CONVERSION_ENGINE', 'rvc')
+    monkeypatch.setenv('RVC_MODEL_DIR', json.dumps({'test-voice': {'path': str(model), 'index': str(index)}}))
+    monkeypatch.setenv('VOICE_CONVERSION_COMMAND', 'adapter --model {model} --index {index} --input {input} --output {output} --pitch {pitch}')
+    calls = []
+    class Result: returncode = 0
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        sf.write(args[args.index('--output') + 1], np.zeros((8000, 1), np.float32), 22050)
+        return Result()
+    monkeypatch.setattr(backend.subprocess, 'run', fake_run)
+
+    response = client.post('/convert', json={'session_id': sid, 'profile_id': p['id'], 'consent_confirmed': True})
+
+    assert response.status_code == 200
+    assert calls[0][calls[0].index('--model') + 1] == str(model)
+    assert calls[0][calls[0].index('--index') + 1] == str(index)
+
 def test_convert_template_unknown_placeholder_and_mock_success(tmp_path, monkeypatch):
     sid = uploaded_session(tmp_path, monkeypatch)
     p = client.post('/profiles', json={'name': 'test', 'session_id': sid, 'consent_confirmed': True}).json()
@@ -134,9 +174,14 @@ def test_real_rvc_conversion_with_installed_engine_and_checkpoint(tmp_path, monk
         model_map = json.loads(os.getenv("RVC_MODEL_DIR", "{}"))
     except ValueError as exc:
         pytest.fail(f"RVC_MODEL_DIR is not valid JSON: {exc}")
-    model_path = Path(model_map.get(model_id, ""))
+    model_entry = model_map.get(model_id, "")
+    model_value = model_entry if isinstance(model_entry, str) else model_entry.get("path", "") if isinstance(model_entry, dict) else ""
+    index_value = model_entry.get("index", "") if isinstance(model_entry, dict) else ""
+    model_path = Path(model_value)
     sample_path = Path(sample_value)
     assert model_path.is_file(), f"RVC checkpoint is missing for configured model id: {model_id}"
+    if index_value:
+        assert Path(index_value).is_file(), f"RVC index is missing for configured model id: {model_id}"
     assert sample_path.is_file(), "RVC integration WAV input does not exist"
     assert sample_path.suffix.lower() == ".wav", "RVC integration sample must be WAV"
 

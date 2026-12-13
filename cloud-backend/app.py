@@ -74,14 +74,22 @@ def metadata(pid: str) -> dict:
     try: return json.loads((p / "metadata.json").read_text(encoding="utf-8"))
     except (OSError, ValueError): raise HTTPException(500, "تعذرت قراءة بيانات الملف الصوتي")
 
+def rvc_model_paths(entry) -> tuple[str, str]:
+    if isinstance(entry, str): return entry, ""
+    if isinstance(entry, dict):
+        model_path, index_path = entry.get("path", ""), entry.get("index", "")
+        if isinstance(model_path, str) and isinstance(index_path, str): return model_path, index_path
+    return "", ""
+
 def conversion_diagnostics() -> dict:
     engine = os.getenv("VOICE_CONVERSION_ENGINE", "").strip().lower()
     template = os.getenv("VOICE_CONVERSION_COMMAND", "").strip()
+    template_args = []
     command_executable = False
     try:
-        args = shlex.split(template)
-        if args:
-            executable = args[0]
+        template_args = shlex.split(template)
+        if template_args:
+            executable = template_args[0]
             command_executable = (Path(executable).is_file() and os.access(executable, os.X_OK)) if os.path.sep in executable else shutil.which(executable) is not None
     except ValueError:
         pass
@@ -90,11 +98,26 @@ def conversion_diagnostics() -> dict:
         if not isinstance(mapping, dict): mapping = {}
     except (TypeError, ValueError):
         mapping = {}
-    model_ids = sorted(k for k, v in mapping.items() if isinstance(k, str) and isinstance(v, str) and Path(v).is_file())
+    model_ids = sorted(
+        k for k, v in mapping.items()
+        if isinstance(k, str)
+        and Path(rvc_model_paths(v)[0]).is_file()
+        and (not rvc_model_paths(v)[1] or Path(rvc_model_paths(v)[1]).is_file())
+    )
+    applio_selected = any("rvc_applio_adapter.py" in arg for arg in template_args)
+    applio_root_value = os.getenv("RVC_APPLIO_ROOT", "").strip()
+    applio_python_value = os.getenv("RVC_APPLIO_PYTHON", "").strip()
+    applio_root = Path(applio_root_value).expanduser() if applio_root_value else None
+    applio_python = (Path(applio_python_value).expanduser() if os.path.sep in applio_python_value else None) if applio_python_value else (applio_root / ".venv" / "bin" / "python" if applio_root else None)
+    applio_python_ok = (applio_python.is_file() and os.access(applio_python, os.X_OK)) if applio_python else False
+    if applio_python_value and os.path.sep not in applio_python_value:
+        applio_python_ok = shutil.which(applio_python_value) is not None
+    applio_available = bool(applio_root and (applio_root / "core.py").is_file() and applio_python_ok)
     engine_valid = engine in {"rvc", "seedvc"}
-    configuration_valid = engine_valid and command_executable and (engine != "rvc" or bool(model_ids))
+    configuration_valid = engine_valid and command_executable and (engine != "rvc" or (bool(model_ids) and (not applio_selected or applio_available)))
     return {"engine": engine, "command_configured": bool(template), "command_executable": command_executable,
-            "model_ids": model_ids, "configuration_valid": configuration_valid}
+            "model_ids": model_ids, "configuration_valid": configuration_valid,
+            "applio_adapter_selected": applio_selected, "applio_available": applio_available}
 
 @app.get("/health")
 def health():
@@ -105,6 +128,7 @@ def health():
             "conversion_configured": diagnostics["command_configured"], "conversion_engine": diagnostics["engine"] or None,
             "conversion_command_available": diagnostics["command_executable"], "rvc_model_count": len(diagnostics["model_ids"]),
             "conversion_configuration_valid": diagnostics["configuration_valid"], "conversion_runtime_verified": conversion_runtime_verified,
+            "rvc_applio_adapter_selected": diagnostics["applio_adapter_selected"], "rvc_applio_available": diagnostics["applio_available"],
             "api_key_required": bool(os.getenv("API_AUTH_TOKEN"))}
 
 @app.middleware("http")
@@ -225,7 +249,7 @@ class ConvertRequest(BaseModel):
 
 
 def conversion_template(template: str, values: dict) -> list[str]:
-    allowed = {"input", "output", "pitch", "reference", "model"}
+    allowed = {"input", "output", "pitch", "reference", "model", "index"}
     try:
         args = shlex.split(template)
         import string
@@ -267,12 +291,14 @@ def convert(req: Optional[ConvertRequest] = None, session_id: Optional[str] = Qu
         if profile_data is None or not profile_data.get("model_id"): raise HTTPException(503, "يتطلب RVC ملفاً model_id مُهيأً من الخادم")
         try: mapping = json.loads(os.getenv("RVC_MODEL_DIR", "{}"))
         except ValueError: raise HTTPException(503, "RVC_MODEL_DIR يجب أن يكون JSON لخريطة معرفات النماذج")
-        model_path = mapping.get(profile_data["model_id"], "")
+        model_path, index_path = rvc_model_paths(mapping.get(profile_data["model_id"], ""))
         if not model_path or not Path(model_path).is_file(): raise HTTPException(503, "نموذج RVC المحدد غير مهيأ على الخادم")
+        if index_path and not Path(index_path).is_file(): raise HTTPException(503, "ملف فهرس RVC المحدد غير مهيأ على الخادم")
     elif not reference.is_file(): raise HTTPException(503, "مرجع Seed-VC غير موجود")
+    else: index_path = ""
     output = folder / "converted.wav"
     output.unlink(missing_ok=True)
-    vals = {"input": str(input_path if req else vocals), "output": str(output), "pitch": str(pitch), "reference": str(reference), "model": model_path}
+    vals = {"input": str(input_path if req else vocals), "output": str(output), "pitch": str(pitch), "reference": str(reference), "model": model_path, "index": index_path}
     args = conversion_template(template, vals)
     timeout = int(os.getenv("CONVERSION_TIMEOUT", "1800"))
     started = time.monotonic()

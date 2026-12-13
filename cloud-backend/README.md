@@ -32,7 +32,7 @@ uvicorn app:app --host 0.0.0.0 --port 7860
 
 ## إعداد تحويل الصوت
 
-الأوامر قوالب يضبطها مسؤول الخادم فقط. تنفذ كوسائط argv مع shell معطل، ولا يقبل API أوامر من المستخدم. المتغيران `VOICE_CONVERSION_ENGINE` و`VOICE_CONVERSION_COMMAND` مطلوبان؛ المحرك المسموح `rvc` أو `seedvc`. المتغيرات المدعومة بالقالب حصراً: `{input}`, `{output}`, `{pitch}`, `{reference}`, `{model}`. أي placeholder غير معروف يجعل الطلب يفشل مغلقاً بـ503. استخدم مسارات تنفيذ وأوزاناً موثوقة.
+الأوامر قوالب يضبطها مسؤول الخادم فقط. تنفذ كوسائط argv مع shell معطل، ولا يقبل API أوامر من المستخدم. المتغيران `VOICE_CONVERSION_ENGINE` و`VOICE_CONVERSION_COMMAND` مطلوبان؛ المحرك المسموح `rvc` أو `seedvc`. المتغيرات المدعومة بالقالب حصراً: `{input}`, `{output}`, `{pitch}`, `{reference}`, `{model}`, `{index}`. أي placeholder غير معروف يجعل الطلب يفشل مغلقاً بـ503. استخدم مسارات تنفيذ وأوزاناً موثوقة.
 
 مثال قالب Seed-VC شكلي؛ طابق الأعلام مع CLI الموثوق لديك، ولا يُثبت المشروع أو الأوزان تلقائياً:
 
@@ -43,21 +43,31 @@ VOICE_CONVERSION_COMMAND="python /opt/seedvc-adapter/infer.py --source {input} -
 
 يستخدم Seed-VC المرجع الصوتي إن كان CLI المحدد يدعم التهيئة بمرجع. تختلف أعلام الإصدارات، ويجب تكييف adapter إدارياً.
 
-RVC غالباً يعتمد checkpoint مدرباً لكل متحدث؛ ليس تحويلاً عاماً zero-shot. يلزم checkpoint مستقل تملك حق استخدامه، ويحدد الملف المرجعي `model_id` كمعرف منطقي لا كمسار. يضبط المسؤول خريطة allow-list في JSON؛ لا يقبل الخادم مساراً من العميل:
+أُضيف `rvc_applio_adapter.py` كموصل فعلي إلى واجهة Applio CLI؛ لا يقوم بمحاكاة التحويل ولا يحمل أوزاناً. يدعم Applio 3.7.2، ويمرر الإدخال/الإخراج وطبقة الصوت وطريقة F0 ومزج index والحماية، ثم يتحقق من WAV الناتج. يفصل بيئة Applio الثقيلة عن FastAPI. تُثبت نسخة المحرك حسب دليل Applio الرسمي، ويحدد المسؤول جذر Applio ومفسر Python المستخدم:
+
+```sh
+git clone --depth 1 --branch 3.7.2 https://github.com/IAHispano/Applio.git /opt/Applio
+# نفّذ تعليمات تثبيت Linux/Colab الرسمية في بيئة Applio المنفصلة.
+python rvc_applio_adapter.py --check
+```
+
+بعد تثبيت المحرك، عيّن إعدادات البيئة في `.env.example`. يربط `RVC_MODEL_DIR` معرف النموذج إلى checkpoint حقيقي؛ يمكن استخدام نص مسار بسيط أو كائن يحوي `path` و`index`:
 
 ```sh
 VOICE_CONVERSION_ENGINE=rvc
-RVC_MODEL_DIR='{"artist-a":"/opt/models/artist-a.pth"}'
-VOICE_CONVERSION_COMMAND="python /opt/rvc-adapter/infer.py --input {input} --output {output} --model {model} --pitch {pitch}"
+RVC_APPLIO_ROOT=/opt/Applio
+RVC_APPLIO_PYTHON=/opt/Applio/.venv/bin/python
+RVC_MODEL_DIR='{"voice-a":{"path":"/opt/models/voice-a.pth","index":"/opt/models/voice-a.index"}}'
+VOICE_CONVERSION_COMMAND="python /app/rvc_applio_adapter.py --input {input} --output {output} --model {model} --index {index} --pitch {pitch}"
 ```
 
-يجب أن يشير كل معرف إلى checkpoint موجود. يفشل RVC مغلقاً إذا غاب المعرف أو الخريطة أو الملف. تأكد أن adapter لا يفسر أي حقل عميل كأمر أو مسار. مهلة التحويل `CONVERSION_TIMEOUT` بالثواني.
+يجب أن يشير كل معرف إلى checkpoint inference بصيغة `.pth` موجود ومصرح باستخدامه. ملف `.index` اختياري لكنه يحسن الاسترجاع؛ إن لم يحدد داخل الخريطة يبحث المحول عن ملف مطابق بجانب checkpoint أو تحت `RVC_INDEX_DIR`. يدعم التطبيق أيضاً صيغة الخرائط القديمة التي تربط المعرف مباشرة بمسار `.pth`. لا يمرر التطبيق مساراً يختاره العميل، ولا يحمّل checkpoint تلقائياً. إعدادات الجودة `RVC_F0_METHOD`, `RVC_INDEX_RATE`, `RVC_VOLUME_ENVELOPE`, و`RVC_PROTECT` موضحة في `.env.example`. مهلة التحويل `CONVERSION_TIMEOUT` بالثواني.
 
 ### إعداد بيئة الخادم وتشخيصها
 
-القالب غير السري في `.env.example` يوضح أسماء متغيرات RVC فقط؛ يجب استبدال مسار adapter ومسار checkpoint بملفات مثبتة فعلًا على الخادم. لا يضم المستودع برنامج RVC أو أوزانًا أو يختار نموذج فنان نيابة عن المشغّل. لا تضع أوزانًا أو عينات صوتية أو أسرار API في Git. لخدمة محلية يمكن نسخ القالب إلى `.env` ثم تشغيل `uvicorn app:app --env-file .env` أو تحميله في shell. في Docker/Colab استخدم إعدادات البيئة أو مخزن الأسرار الخاص بالمنصة، وتأكد أن المسارات تشير إلى ملفات موجودة داخل بيئة الحاوية/الجلسة.
+القالب غير السري في `.env.example` يوضح إعدادات التشغيل؛ يجب تثبيت Applio على الخادم ووضع checkpoint مصرح به على قرصه. لا يضم المستودع برنامج Applio أو أوزان متحدثين، ولا يختار نموذج فنان. لا تضع أوزاناً أو عينات صوتية أو أسرار API في Git. صورة Backend Docker تبقى خفيفة؛ شغّل Applio في virtualenv على المضيف أو اربط بيئته وأوزانه داخل الحاوية عبر volumes بحيث تصبح المسارات في القالب مرئية للعملية نفسها. في Colab، راجع [دليل Applio الرسمي للتثبيت والسحابة](https://docs.applio.org/getting-started/cloud-guides/)؛ يجب تشغيل الخلايا في جلسة Colab فعلية لتثبيت الاعتماديات، ولا تستمر الجلسة أو ملفاتها بعد انتهائها إلا إذا حُفظت في تخزين دائم.
 
-في RVC، يلزم `VOICE_CONVERSION_ENGINE=rvc`، وقالب `VOICE_CONVERSION_COMMAND` يشغّل adapter متوافقًا فعلًا مع نسخة RVC المثبتة، وخريطة JSON في `RVC_MODEL_DIR` تربط معرف النموذج بمسار checkpoint موجود. يجب أن يتطابق `model_id` في الملف الشخصي مع مفتاح الخريطة. `/health` يفحص التهيئة الأساسية فقط ولا يستطيع إثبات التوافق الصوتي أو سلامة checkpoint؛ راجع `/models` ثم نفّذ اختبار التكامل أدناه على الخادم نفسه.
+في RVC، يلزم `VOICE_CONVERSION_ENGINE=rvc`، وApplio runtime، وخريطة JSON في `RVC_MODEL_DIR` تربط معرف النموذج بمسار checkpoint موجود. يجب أن يتطابق `model_id` في الملف الشخصي مع مفتاح الخريطة. `/health` يعرض `rvc_applio_available` وفحصاً أساسياً للملفات/الأمر؛ لا يثبت ذلك نجاح inference. نفّذ `python rvc_applio_adapter.py --check` ثم اختبار التكامل أدناه على الخادم نفسه؛ فقط تحويل حقيقي ناجح يجعل `conversion_runtime_verified` صحيحاً.
 
 اختبار RVC الحقيقي لا يستخدم `subprocess` وهميًا. عيّن `RVC_INTEGRATION_MODEL_ID` إلى مفتاح موجود و`RVC_INTEGRATION_INPUT` إلى ملف WAV قصير تملك حق استخدامه، ثم شغّل:
 

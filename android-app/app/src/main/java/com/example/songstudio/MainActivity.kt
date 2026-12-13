@@ -617,7 +617,7 @@ private fun Screen(vm: StudioViewModel = viewModel()) {
                         )
                     }
                 }
-            }
+            } else Text("لا يوجد نموذج RVC (.pth) مهيأ على الخادم؛ التسجيل المرجعي هنا لا ينشئ نموذج التحويل وحده.", style = MaterialTheme.typography.bodySmall, color = StudioGold)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(ui.consent, vm::consent, colors = CheckboxDefaults.colors(checkedColor = StudioPink))
                 Spacer(Modifier.width(8.dp))
