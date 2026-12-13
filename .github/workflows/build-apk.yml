@@ -1,9 +1,9 @@
 name: Build Arabic Studio APK
 
-on:
+"on":
   push:
     branches: [main]
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -30,7 +30,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: تثبيت Android SDK 35
-        run: "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+        shell: bash
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk_root" || { echo "Android SDK path is not configured" >&2; exit 1; }
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$sdkmanager" || { echo "sdkmanager was not found under $sdk_root" >&2; exit 1; }
+          "$sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       - name: بناء APK
         working-directory: android-app
